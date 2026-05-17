@@ -1,22 +1,33 @@
 # kali-coach
 
-Lightweight local AI assistant for Kali Linux penetration testing. Runs entirely offline via Ollama with zero framework bloat.
+Lightweight local AI assistant for Kali Linux penetration testing. Runs entirely offline via Ollama. Single Python file, stdlib only, no framework bloat.
 
-## What It Does
+## What v2 changed
 
-- Interactive CLI chat with a local LLM tuned for Kali Linux tools
-- Suggests commands in code blocks, then executes them on your confirmation
-- Feeds command output back to the model for analysis and next-step coaching
-- Streaming responses — tokens appear as they're generated
-- Context compaction when conversations get long
+v1 dumped ten broad commands per turn behind a `/run` menu. v2 fixes the three things that made it slow and clunky on CPU-only hardware:
+
+- **Smaller, faster model.** Default is `qwen3:4b-instruct-2507` (non-thinking, ~2× faster than qwen3:8b on a 16 GB CPU laptop). The 2507 refresh skips reasoning blocks that wasted tokens before generating an answer.
+- **Structured output forces one command per turn.** v2 uses Ollama's JSON-schema output to require `{command, rationale, done}` on every reply. No more 10-command menus. The model literally cannot emit a list.
+- **ReAct loop replaces the run-menu.** Each turn: model proposes one command → you press `y` (run) / `n` (skip) / `e` (edit inline) / `s` (stop loop) → output is fed back → model proposes the next command. Feels like working with a partner, not picking from a menu.
+
+Plus: env-var config, session save/load, on-the-fly model swap, output truncation, context-fill indicator.
+
+## What it does
+
+- Interactive CLI chat with a local LLM tuned for Kali tools
+- Proposes one command at a time with a short rationale
+- Inline command editing before execution
+- Truncates huge command output (long nmap scans, gobuster floods) before feeding it back to the model so context doesn't blow up
+- Save and resume engagements across sessions
+- Shows context fill — warns when it's time to `/compact`
 
 ## Requirements
 
-- Kali Linux (or any Debian-based distro with pentesting tools installed)
-- Python 3 (ships with Kali)
-- [Ollama](https://ollama.ai) for local inference
-- 16GB RAM recommended (runs on less with smaller models)
-- No GPU required — runs on CPU
+- Kali Linux or any Debian-based distro
+- Python 3.8+ (stdlib only, no `pip install` needed)
+- [Ollama](https://ollama.ai)
+- 16 GB RAM recommended for the default 4B model. 8 GB works with a smaller model (see Customization).
+- No GPU required — designed for CPU
 
 ## Setup
 
@@ -26,75 +37,35 @@ Lightweight local AI assistant for Kali Linux penetration testing. Runs entirely
 curl -fsSL https://ollama.ai/install.sh | sudo sh
 ```
 
-### 2. Create the model
+### 2. Tune Ollama for CPU (one-time)
 
-kali-coach uses a custom qwen3:8b variant with thinking mode disabled for faster responses.
-
-```bash
-ollama pull qwen3:8b
-
-cat > /tmp/Modelfile << 'EOF'
-FROM qwen3:8b
-PARAMETER num_ctx 4096
-TEMPLATE """{{- if or .System .Tools }}<|im_start|>system
-{{ if .System }}{{ .System }}{{ end }}
-{{- if .Tools }}
-
-# Tools
-
-You may call one or more functions to assist with the user query.
-
-You are provided with function signatures within <tools></tools> XML tags:
-<tools>
-{{- range .Tools }}
-{"type": "function", "function": {{ .Function }}}
-{{- end }}
-</tools>
-
-For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
-<tool_call>
-{"name": <function-name>, "arguments": <args-json-object>}
-</tool_call>
-{{- end -}}
-<|im_end|>
-{{ end }}
-{{- range $i, $_ := .Messages }}
-{{- $last := eq (len (slice $.Messages $i)) 1 -}}
-{{- if eq .Role "user" }}<|im_start|>user
-{{ .Content }} /no_think<|im_end|>
-{{ else if eq .Role "assistant" }}<|im_start|>assistant
-{{ if .Content }}{{ .Content }}
-{{- else if .ToolCalls }}<tool_call>
-{{ range .ToolCalls }}{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
-{{ end }}</tool_call>
-{{- end }}{{ if not $last }}<|im_end|>
-{{ end }}
-{{- else if eq .Role "tool" }}<|im_start|>user
-<tool_response>
-{{ .Content }}
-</tool_response><|im_end|>
-{{ end }}
-{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant
-<think>
-
-</think>
-
-{{ end }}
-{{- end }}"""
-SYSTEM "You are a helpful Kali Linux assistant specializing in penetration testing tools and techniques."
-EOF
-
-ollama create qwen3:8b-nothin -f /tmp/Modelfile
-```
-
-### 3. Install kali-coach
+These environment variables make a real difference on CPU. Add to `~/.bashrc` or `~/.zshrc`:
 
 ```bash
-curl -o ~/.local/bin/kali-coach https://raw.githubusercontent.com/michaelbpyle/kali-coach/master/kali-coach.py
-chmod +x ~/.local/bin/kali-coach
+export OLLAMA_FLASH_ATTENTION=1       # ~2x attention speedup where supported
+export OLLAMA_KV_CACHE_TYPE=q8_0      # halve KV cache memory, frees RAM for weights
 ```
 
-Or clone the repo:
+Then restart Ollama: `systemctl --user restart ollama` (or kill and re-run `ollama serve`).
+
+### 3. Pull the model and apply the kali-coach Modelfile
+
+```bash
+ollama pull qwen3:4b-instruct-2507
+ollama create kali-coach -f Modelfile
+```
+
+The `Modelfile` in this repo bakes in `num_ctx=2048`, the sampling settings from Qwen's model card, and the one-command-per-turn system prompt with few-shot examples.
+
+If `qwen3:4b-instruct-2507` isn't in your Ollama registry yet, pull from Hugging Face instead:
+
+```bash
+ollama pull hf.co/Qwen/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M
+```
+
+Then edit the `FROM` line in `Modelfile` to match.
+
+### 4. Install the script
 
 ```bash
 git clone https://github.com/michaelbpyle/kali-coach.git
@@ -102,47 +73,104 @@ cp kali-coach/kali-coach.py ~/.local/bin/kali-coach
 chmod +x ~/.local/bin/kali-coach
 ```
 
-### 4. Run
+### 5. Run
 
 ```bash
 kali-coach
 ```
 
+If you used a different name in step 3, set it:
+
+```bash
+KALI_COACH_MODEL=kali-coach kali-coach
+```
+
 ## Usage
 
 ```
-you> how do I scan a network for active hosts?
+you> find live hosts on 10.0.0.0/24
+
+$ nmap -sn 10.0.0.0/24
+  ARP/ping sweep, no port scan, fast on a /24.
+y/n/e/s> y
+
+Nmap scan report for 10.0.0.1
+Host is up (0.0012s latency).
+...
+[exit 0]
+[ctx ███░░░░░░░ 612/2048]
+
+$ nmap -sV -p- 10.0.0.5
+  full port scan with version detection on the live host you'd want to enumerate first
+y/n/e/s> e
+edit> nmap -sV -p 22,80,443,445 10.0.0.5
 ```
 
-The model responds with an explanation and commands in code blocks. Type `/run` to execute them with confirmation for each.
+Press `y` to run as-is, `n` to ask for a different command, `e` to edit inline (the suggested command pre-fills your prompt — edit and hit Enter), or `s` to stop the loop and go back to typing your own question.
 
-### Commands
+### Slash commands
 
 | Command | Description |
 |---------|-------------|
-| `/run` | Execute the commands from the last response (confirms each one) |
-| `/compact` | Free up context window when conversation gets long |
+| `/help` | Show available commands |
+| `/model <name>` | Switch Ollama model mid-session (e.g. `qwen2.5-coder:7b` if you want a bigger one for a tough problem) |
+| `/system <text>` | Replace the system prompt for this session |
+| `/save <name>` | Save current session to `~/.kali-coach/sessions/<name>.json` |
+| `/load <name>` | Load a saved session |
+| `/sessions` | List saved sessions |
+| `/compact` | Drop old turns to free context |
+| `/reset` | Clear history, keep system prompt |
+| `/ctx` | Show approximate context fill |
 | `/quit` | Exit |
 
-## Response Times
+## Environment variables
 
-Depends on hardware. On a mid-range laptop CPU (no GPU):
-- Simple questions: ~10 seconds
-- Detailed multi-step guides: 30-90 seconds
+Override any default without editing the script:
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `KALI_COACH_MODEL` | `qwen3:4b-instruct-2507` | Any Ollama model name |
+| `KALI_COACH_API` | `http://127.0.0.1:11434` | Point to a remote Ollama instance |
+| `KALI_COACH_CTX` | `2048` | Context window (keep matched to your Modelfile) |
+| `KALI_COACH_TEMP` | `0.3` | Sampling temperature for structured output |
+| `KALI_COACH_MAX_OUTPUT` | `4000` | Chars of command output fed back to the model |
+| `KALI_COACH_CMD_TIMEOUT` | `300` | Per-command timeout in seconds |
+| `KALI_COACH_SYSTEM_FILE` | unset | Path to a file whose contents replace the built-in system prompt |
+| `KALI_COACH_HOME` | `~/.kali-coach` | Where sessions live |
+
+## Response times
+
+On a mid-range CPU laptop (no GPU):
+
+- `qwen3:4b-instruct-2507`: ~12-18 tokens/sec → tight answers in under 10 seconds
+- `qwen2.5-coder:7b`: ~6-10 tokens/sec → use for tougher problems via `/model`
 - First query after boot is slowest (model loads into RAM)
 
-## Customization
+If yours is significantly slower, verify `OLLAMA_FLASH_ATTENTION=1` is set and that `num_thread` matches your physical (not logical) core count. Add `PARAMETER num_thread N` to the `Modelfile` and re-run `ollama create kali-coach -f Modelfile`.
 
-Edit `kali-coach.py` to change:
-- `MODEL` — switch to a different Ollama model
-- `SYSTEM` — customize the system prompt
-- `API` — point to a different Ollama instance
+## Lower-resource fallback
 
-## Why Not Use an Agent Framework?
+For machines under 16 GB RAM, swap to a smaller model:
 
-Agent frameworks like Claude Code, Goose, and OpenClaw send massive system prompts (4,000-6,000+ tokens of tool schemas and instructions) that overwhelm small models on CPU. A 7-8B model spends minutes just processing the system prompt before generating a single token.
+```bash
+KALI_COACH_MODEL=qwen3:1.7b kali-coach
+```
 
-kali-coach skips all of that. The system prompt is ~200 tokens. The model writes commands naturally in code blocks. The script handles execution. Same workflow, orders of magnitude faster on local hardware.
+Quality drops noticeably, but it stays responsive.
+
+## Tests
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+20 tests cover output truncation, history compaction, session save/load, slash dispatch, and config defaults. No Ollama required.
+
+## Why not use an agent framework?
+
+Agent frameworks (Claude Code, Goose, OpenInterpreter) send 4,000-6,000 token system prompts full of tool schemas. A 4-8B model on CPU spends minutes just processing the prompt before generating its first token.
+
+kali-coach's system prompt is ~250 tokens. The model writes exactly one command per turn (enforced by JSON schema). The script handles execution. Same workflow as a heavy framework, orders of magnitude faster on local hardware.
 
 ## License
 
